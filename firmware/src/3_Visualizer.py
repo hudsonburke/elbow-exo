@@ -226,6 +226,9 @@ def make_default_system_data() -> dict[str, object]:
         "upAng": 0.0,
         "elbAng": 0.0,
         "spikeCnt": 0,
+        "state_ok": 0,  # different
+        "state_bad": 0, # different
+        "state_seq": 0, # different
         "lines_read": 0,
         "quaternion_lines_read": 0,
     }
@@ -492,6 +495,12 @@ def parse_state_line(line: str) -> bool:
     _prevM2A = m2_current
     _prevM2T = m2_target
 
+    # sysData["state_seq"] = int(sysData["state_seq"]) + 1
+    # sysData["state_ok"] = int(sysData["state_ok"]) + 1
+
+    sysData["state_seq"] += 1   # different
+    sysData["state_ok"] += 1    # different
+
     return True
 
 
@@ -507,7 +516,8 @@ def parse_serial_line(line: str) -> None:
         return
 
     if line.startswith("STATE,"):
-        parse_state_line(line)
+        if not parse_state_line(line):
+            sysData["state_bad"] += 1
         return
 
     quatMatch = QUAT_RE.match(line)
@@ -538,7 +548,8 @@ def parse_serial_line(line: str) -> None:
         return
 
     # Show controller messages such as selections, stops, and errors.
-    print(line)
+    if RAW_PRINT: # different
+        print(line)
 
 
 def process_serial_messages() -> None:
@@ -657,6 +668,7 @@ def main() -> None:
     m2PwmHist: deque[float] = deque(maxlen=HIST_N)
 
     start_time = time.monotonic()
+    lastSeq = 0  # different
 
     # ---------------------
     # 3D arm panel
@@ -789,7 +801,7 @@ def main() -> None:
     angle_axis.set_ylabel("Angle θ(t) (degrees)", fontsize=8)
     angle_axis.grid(True, alpha=0.3)
     angle_axis.set_xlim(0.0, 1.0)
-    angle_axis.set_ylim(-5, 95)
+    angle_axis.set_ylim(-5, 120) # naz_edit from 95 to 120
     angle_axis.legend(loc="upper right", fontsize=7, ncol=2)
 
 
@@ -881,7 +893,7 @@ def main() -> None:
     )
 
     def reset_plot_history() -> None:
-        nonlocal start_time
+        nonlocal start_time, lastSeq
 
         timeHist.clear()
 
@@ -899,6 +911,7 @@ def main() -> None:
         m2PwmHist.clear()
 
         start_time = time.monotonic()
+        lastSeq = int(sysData["state_seq"])
 
         for line in (
             m1AngLine,
@@ -974,6 +987,8 @@ def main() -> None:
     figure.canvas.mpl_connect("key_press_event", handle_key_press)
 
     def update_plot(_frame):
+        nonlocal lastSeq # different
+
         process_serial_messages()
 
         # Update the 3D arm using the newest IMU quaternions.
@@ -1010,34 +1025,39 @@ def main() -> None:
             [elbow[2], hand[2]]
         )
 
-        runTime = time.monotonic() - start_time
+        stateSeq = int(sysData["state_seq"]) # different
 
-        m1_current = float(sysData["m1_current"])
-        m1_target = float(sysData["m1_target"])
-        m1Pwm = float(sysData["m1_u_cmd"])
-        m1Vel = float(sysData["m1Vel"])
-        m1TgtVel = float(sysData["m1TgtVel"])
+        if stateSeq != lastSeq: # different
+            lastSeq = stateSeq  # different
 
-        m2_current = float(sysData["m2_current"])
-        m2_target = float(sysData["m2_target"])
-        m2Pwm = float(sysData["m2_u_cmd"])
-        m2Vel = float(sysData["m2Vel"])
-        m2TgtVel = float(sysData["m2TgtVel"])
+            runTime = time.monotonic() - start_time
 
-        timeHist.append(runTime)
+            m1_current = float(sysData["m1_current"])
+            m1_target = float(sysData["m1_target"])
+            m1Pwm = float(sysData["m1_u_cmd"])
+            m1Vel = float(sysData["m1Vel"])
+            m1TgtVel = float(sysData["m1TgtVel"])
 
-        m1AngHist.append(m1_current)
-        m1TgtHist.append(m1_target)
-        m2AngHist.append(m2_current)
-        m2TgtHist.append(m2_target)
+            m2_current = float(sysData["m2_current"])
+            m2_target = float(sysData["m2_target"])
+            m2Pwm = float(sysData["m2_u_cmd"])
+            m2Vel = float(sysData["m2Vel"])
+            m2TgtVel = float(sysData["m2TgtVel"])
 
-        m1VHist.append(m1Vel)
-        m1TVHist.append(m1TgtVel)
-        m2VHist.append(m2Vel)
-        m2TVHist.append(m2TgtVel)
+            timeHist.append(runTime)
 
-        m1PwmHist.append(m1Pwm)
-        m2PwmHist.append(m2Pwm)
+            m1AngHist.append(m1_current)
+            m1TgtHist.append(m1_target)
+            m2AngHist.append(m2_current)
+            m2TgtHist.append(m2_target)
+
+            m1VHist.append(m1Vel)
+            m1TVHist.append(m1TgtVel)
+            m2VHist.append(m2Vel)
+            m2TVHist.append(m2TgtVel)
+
+            m1PwmHist.append(m1Pwm)
+            m2PwmHist.append(m2Pwm)
 
         # Graph 1: current and target angles.
         m1AngLine.set_data(timeHist, m1AngHist)

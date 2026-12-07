@@ -203,15 +203,9 @@ const int MANUAL_PWM = 125;
 // the same orientation drift as the IMUs. The upper limit uses the corrected
 // elbow angle and can optionally also use an encoder count after calibration.
 
-// const float ELB_MIN = 0.0;
-// const float ELB_MAX = 100.0;
-// const float ELB_REL = 98.0;
-
-// naz_edit: adding more physical limits for elbow
-const float ELB_MIN = 3.0f;
-const float ELB_MAX = 135.0f;
-const float ELB_MIN_REL = 5.0f;
-const float ELB_REL = 132.0f;
+const float ELB_MIN = 0.0;
+const float ELB_MAX = 100.0;
+const float ELB_REL = 98.0;
 
 // At full extension, encoder2 is set to zero.
 // The enter and release margins stop the limit from turning on and off quickly.
@@ -228,7 +222,7 @@ const long M2_UP_REL = 89000;
 // Automatic elbow-only zero correction.
 // The encoder must remain at the lower limit while the elbow is nearly still.
 // This corrects IMU drift without changing Motor 1's IMU reference.
-const bool AUTO_ZERO = false; //naz_edit: temporary change 
+const bool AUTO_ZERO = false;// naz_edit: no automatic zeroing for now, to avoid unexpected movement
 const unsigned long LOW_HOLDMS = 400;
 const unsigned long ZERO_WAIT = 2000;
 const float LOW_VEL = 1.0;
@@ -404,10 +398,10 @@ MotorController motor2 = {
   false, false, false, false, 0, 0, 0
 };
 
-// Existing target mapping is preserved: key 0 means 5 degrees.
+// Existing target mapping is preserved: key 0 means 5 degrees. naz_edit: changed 5 to 2, lets ses what happens
 const float TGT_LIST[10] = {
-  0.0, 10.0, 20.0, 30.0, 40.0, // naz_edit: here changed the initial 0 angle to 0.0 instead of 5.0
-  50.0, 60.0, 70.0, 80.0, 90.0
+  3.0, 10.0, 20.0, 30.0, 40.0,
+  50.0, 60.0, 70.0, 80.0, 95.0 // naz_edit: testing 95 hehe 
 };
 
 // Target, oscillation, and manual arrow commands affect the selected motor.
@@ -450,6 +444,34 @@ const unsigned long SET_MS = 200;
 const unsigned long PREP_MS = 300;
 
 // ----------------------
+// Motor 2 bounded identification (bench/mannequin ONLY)
+// ----------------------
+// DISABLED until travel limits and a safe PWM are experimentally verified.
+// Set IDENT_ARM to true only after reviewing the values below.
+// This is NOT a cable-force limit. Use external power cutoff and force protection.
+const bool IDENT_ARM = false;
+const int IDENT_PWM = 125;         // REQUIRED: verified positive PWM (1..255)
+const float IDENT_MIN_DEG = 0.0f; // REQUIRED: calibrated safe lower angle
+const float IDENT_MAX_DEG = 95.0f; // REQUIRED: calibrated safe upper angle
+const long IDENT_MAX_COUNTS = 0;   // REQUIRED: safe absolute encoder travel from start
+const float IDENT_MAX_VEL = 0.0f;  // REQUIRED: safe joint speed, deg/s
+const float IDENT_MAX_JUMP = 12.0f;// Abort on implausible single-sample IMU jump
+const unsigned long IDENT_PULSE_MS = 120; // Short initial pulse, not a verified safe duration
+const unsigned long IDENT_COAST_MS = 600;
+const unsigned long IDENT_TOTAL_MS = 1000; // Hard software time bound
+
+struct Ident2State {
+  bool active = false;
+  bool pulse = false;
+  unsigned long startedMs = 0;
+  unsigned long prevUs = 0;
+  long startCounts = 0;
+  float prevDeg = 0.0f;
+  float velDps = 0.0f;
+};
+Ident2State ident2;
+
+// ----------------------
 // Runtime timing
 // ----------------------
 // These variables remember when control and serial printing last ran.
@@ -469,7 +491,6 @@ QuaternionData conjugateQuaternion(QuaternionData q);
 QuaternionData multiplyQuaternions(QuaternionData a, QuaternionData b);
 QuaternionData fromBnoQuaternion(imu::Quaternion q);
 float quaternionAngleDeg(QuaternionData q);
-float signedQuaternionAngleDeg(QuaternionData q);
 
 void resetJointAngleFilter(float startDeg);
 float filterJointAngle(float rawDeg);
@@ -528,6 +549,9 @@ const char* getControlModeName(const MotorController& motor);
 void printQuaternion(const char* label, QuaternionData q);
 void printTelemetry();
 void printMenu();
+void startIdent2();
+void stopIdent2(const char* reason);
+void updateIdent2(bool longGap);
 
 
 // Quaternion math
@@ -587,40 +611,6 @@ float quaternionAngleDeg(QuaternionData q) {
   return 2.0 * acos(w) * 180.0 / PI;
 }
 
-
-// naz_edit: adding quaternionAngleDeg that doesn't do magnitude 
-const float HINGE_X = 0.0f;
-const float HINGE_Y = 0.0f; 
-const float HINGE_Z = 1.0f;// naz_edit: changed from 0.0f to 1.0f to match the hinge axis of the elbow, and made x = 0.0f from 1.0f
-
-float signedQuaternionAngleDeg(QuaternionData q) {
-  q = normalizeQuaternion(q);
-
-  // Choose one consistent quaternion representation.
-  if (q.w < 0.0f) {
-    q.w = -q.w;
-    q.x = -q.x;
-    q.y = -q.y;
-    q.z = -q.z;
-  }
-
-  // Full rotation magnitude.
-  float magnitudeDeg =
-      2.0f * acos(constrain(q.w, -1.0f, 1.0f))
-      * 180.0f / PI;
-
-  // Use the hinge axis only for direction.
-  float axisComponent =
-      q.x * HINGE_X +
-      q.y * HINGE_Y +
-      q.z * HINGE_Z;
-
-  if (axisComponent < 0.0f) {
-    return -magnitudeDeg;
-  }
-
-  return magnitudeDeg;
-}
 
 // IMU filtering
 
@@ -743,8 +733,7 @@ void readImus() {
       conjugateQuaternion(upRelQ), frRelQ);
 
   upAngDeg = quaternionAngleDeg(upRelQ);
-  // rawJntDeg = quaternionAngleDeg(elbRelQ);
-  rawJntDeg = signedQuaternionAngleDeg(elbRelQ); // naz_edit: using signed quaternion angle for elbow
+  rawJntDeg = quaternionAngleDeg(elbRelQ);
 
   // First filter the uncorrected relative IMU angle. Then subtract the
   // encoder-confirmed drift offset. This keeps filtering and drift correction
@@ -875,48 +864,19 @@ bool isMotor2(const MotorController& motor) {
 // every negative encoder value as being at the lower limit, which could block
 // reverse/down movement during the entire range of motion when the encoder
 // direction was negative.
-// bool readMotor2LowerLimit() {
-//   long curCnt = getEncoderCounts(motor2);
-//   long lowDist = labs(
-//       curCnt - M2_LOW
-//   );
-
-//   if (m2LowOn) {
-//     return lowDist <=
-//         M2_LOW_OUT;
-//   }
-
-//   return lowDist <=
-//       M2_LOW_IN;
-// }
-
-// naz_edit: adding what Claude suggeted for lower limit check, 
-// using both encoder and angle limit with different thresholds for entering and exiting the limit state
-
 bool readMotor2LowerLimit() {
   long curCnt = getEncoderCounts(motor2);
-
-  long lowDist = labs(curCnt - M2_LOW);
-
-  bool encoderLimit;
-
-  if (m2LowOn) {
-    encoderLimit = lowDist <= M2_LOW_OUT;
-  } else {
-    encoderLimit = lowDist <= M2_LOW_IN;
-  }
-
-  bool angleLimit;
+  long lowDist = labs(
+      curCnt - M2_LOW
+  );
 
   if (m2LowOn) {
-    // Stay in the lower-limit state until the joint moves above 5 degrees.
-    angleLimit = jntAngDeg <= ELB_MIN_REL;
-  } else {
-    // Activate the lower limit at 3 degrees or below.
-    angleLimit = jntAngDeg <= ELB_MIN;
+    return lowDist <=
+        M2_LOW_OUT;
   }
 
-  return encoderLimit || angleLimit;
+  return lowDist <=
+      M2_LOW_IN;
 }
 
 // Reads the upper elbow safety limit with a small release margin.
@@ -1020,7 +980,7 @@ void correctElbowZeroAtLowerLimit() {
 
   // filtJntDeg is the filtered angle before offset subtraction.
   // Saving it as the offset makes the corrected elbow angle equal to zero.
-  elbZeroDeg = filtJntDeg - ELB_MIN; // naz_edit: changed from 0.0 to ELB_MIN to match the new physical limit
+  elbZeroDeg = filtJntDeg;
   jntAngDeg = ELB_MIN;
 
   // Re-anchor the encoder at the known mechanical lower limit.
@@ -1143,6 +1103,119 @@ void motorHold(MotorController& motor) {
   // Active braking. Replace with motorOff(motor) if the driver should coast.
   analogWrite(motor.inputPin1, 255);
   analogWrite(motor.inputPin2, 255);
+}
+
+
+// Motor 2 bench identification: fixed positive command, coast, and independent guards.
+// Ident records are produced once per 100 Hz control update, with the ACTUAL command.
+void stopIdent2(const char* reason) {
+  if (!ident2.active) return;
+  ident2.active = false;
+  ident2.pulse = false;
+  motorOff(motor2);
+  motor2.pwmCommand = 0;
+  motor2.pwmCmd = 0.0f;
+  motor2.normEff = 0.0f;
+  Serial.print("IDENT2_END,");
+  Serial.print(millis());
+  Serial.print(",");
+  Serial.println(reason);
+}
+
+void startIdent2() {
+  if (ident2.active) return;
+  if (!IDENT_ARM || IDENT_PWM <= 0 || IDENT_PWM > 255 ||
+      IDENT_MIN_DEG < 0.0f || IDENT_MAX_DEG <= IDENT_MIN_DEG ||
+      IDENT_MAX_DEG > ELB_MAX || IDENT_MAX_COUNTS <= 0 ||
+      IDENT_MAX_VEL <= 0.0f || IDENT_PULSE_MS >= IDENT_TOTAL_MS ||
+      IDENT_PULSE_MS + IDENT_COAST_MS > IDENT_TOTAL_MS) {
+    Serial.println("IDENT2_REFUSED,limits_not_configured");
+    return;
+  }
+  // No control mode may be simultaneously active on either motor.
+  if (!imusReady || motor1.ctrlOn || motor1.manOn ||
+      motor2.ctrlOn || motor2.manOn || motor2.oscOn || motor2.oscPrep) {
+    Serial.println("IDENT2_REFUSED,controller_busy_or_imu_unready");
+    return;
+  }
+  readImus();
+  updateElbowSafetyState();
+  float angle = getFeedbackAngle(motor2);
+  if (!isfinite(angle) || angle <= IDENT_MIN_DEG ||
+      angle >= IDENT_MAX_DEG || m2LowOn || m2UpOn) {
+    Serial.println("IDENT2_REFUSED,unsafe_start_angle_or_limit");
+    return;
+  }
+  motorOff(motor1);
+  motorOff(motor2);
+  resetControllerState(motor2, true);
+  ident2.active = true;
+  ident2.pulse = false;
+  ident2.startedMs = millis();
+  ident2.prevUs = micros();
+  ident2.startCounts = getEncoderCounts(motor2);
+  ident2.prevDeg = angle;
+  ident2.velDps = 0.0f;
+  Serial.println("IDENT2_BEGIN,time_ms,elapsed_ms,phase,pwm_signed,angle_deg,velocity_deg_s,encoder_counts,delta_counts");
+}
+
+void updateIdent2(bool longGap) {
+  if (!ident2.active) return;
+  unsigned long nowMs = millis();
+  unsigned long nowUs = micros();
+  unsigned long elapsed = nowMs - ident2.startedMs;
+  float angle = getFeedbackAngle(motor2);
+  long counts = getEncoderCounts(motor2);
+  long delta = counts - ident2.startCounts;
+  float dt = (nowUs - ident2.prevUs) * 0.000001f;
+  float stepDeg = angle - ident2.prevDeg;
+  float rawVel = dt > 0.0f ? stepDeg / dt : 0.0f;
+  ident2.velDps = 0.2f * rawVel + 0.8f * ident2.velDps;
+  ident2.prevUs = nowUs;
+  ident2.prevDeg = angle;
+
+  const char* abortReason = nullptr;
+  if (longGap || dt <= 0.0f || dt > GAP_SEC) abortReason = "control_timing_gap";
+  else if (!isfinite(angle) || !isfinite(rawVel)) abortReason = "imu_invalid";
+  else if (fabsf(stepDeg) > IDENT_MAX_JUMP) abortReason = "imu_jump";
+  else if (angle <= IDENT_MIN_DEG || angle >= IDENT_MAX_DEG) abortReason = "angle_bound";
+  else if (labs(delta) >= IDENT_MAX_COUNTS) abortReason = "encoder_bound";
+  else if (fabsf(rawVel) >= IDENT_MAX_VEL) abortReason = "velocity_bound";
+  else if (m2LowOn || m2UpOn) abortReason = "mechanical_limit";
+  else if (elapsed >= IDENT_TOTAL_MS) abortReason = "hard_timeout";
+  if (abortReason) {
+    motorOff(motor2);
+    stopIdent2(abortReason);
+    return;
+  }
+
+  bool pulse = elapsed < IDENT_PULSE_MS;
+  ident2.pulse = pulse;
+  // First experiments: FORWARD ONLY. Reversal needs independent validation.
+  int cmd = pulse ? IDENT_PWM : 0;
+  if (cmd > 0 && motorDirectionBlockedByElbowSafety(motor2, FORWARD)) {
+    stopIdent2("direction_blocked");
+    return;
+  }
+  if (cmd > 0) driveMotor(motor2, FORWARD, cmd);
+  else motorOff(motor2);
+  motor2.pwmCommand = cmd;
+  motor2.pwmCmd = cmd * motor2.motSign;
+  motor2.normEff = (float)cmd / 255.0f;
+  motor2.measVel = ident2.velDps;
+  motor2.tgtAngDeg = angle;
+
+  Serial.print("IDENT2,"); Serial.print(nowMs);
+  Serial.print(","); Serial.print(elapsed);
+  Serial.print(","); Serial.print(pulse ? "PULSE" : "COAST");
+  Serial.print(","); Serial.print(motor2.pwmCmd, 0);
+  Serial.print(","); Serial.print(angle, 4);
+  Serial.print(","); Serial.print(ident2.velDps, 4);
+  Serial.print(","); Serial.print(counts);
+  Serial.print(","); Serial.println(delta);
+
+  if (!pulse && elapsed >= IDENT_PULSE_MS + IDENT_COAST_MS)
+    stopIdent2("complete");
 }
 
 
@@ -1723,7 +1796,7 @@ void setFixedTarget(MotorController& motor, float tgtAngDeg) {
   motor.manOn = false;
   motor.manDir = 0;
   stopOscillation(motor);
-  tgtAngDeg = constrain(tgtAngDeg, 0.0f, 90.0f);
+  tgtAngDeg = constrain(tgtAngDeg, 0.0f, 105.0f); // naz_edit: added 105.0f to allow for elbow extension beyond 90 degrees
   initializeControllerForTarget(motor, tgtAngDeg);
 
   Serial.print(motor.name);
@@ -1889,6 +1962,7 @@ void stopMotor(MotorController& motor, const char* reason) {
 
 // Emergency-stop helper for both motors.
 void stopAllMotion(const char* reason) {
+  stopIdent2(reason);
   stopOscillation(motor1);
   stopOscillation(motor2);
 
@@ -1939,6 +2013,18 @@ void checkSerialCommands() {
 
 // Connects each keyboard/serial command to a controller action.
 void handleSerialCommand(char command) {
+  // Any other command aborts identification rather than changing motor mode.
+  if (ident2.active) {
+    stopIdent2("serial_interrupt");
+    // Stop commands remain usable; all other commands are swallowed.
+    if (!(command == 's' || command == 'S' || command == 'e' ||
+          command == 'E' || command == 'p' || command == 'P' ||
+          command == ' ')) return;
+  }
+  if (command == 't' || command == 'T') {
+    startIdent2();
+    return;
+  }
   if (command == 'j' || command == 'J') {
     selMotor = &motor1;
     Serial.println("Selected Motor 1.");
@@ -2005,6 +2091,7 @@ void handleSerialCommand(char command) {
 // Converts the final byte of an ANSI arrow-key sequence into manual motion.
 // D is left/reverse. C is right/forward.
 void handleArrowCommand(char arrowCode) {
+  if (ident2.active) { stopIdent2("arrow_interrupt"); return; }
   if (arrowCode == 'D') {
     startManualDrive(*selMotor, REVERSE);
     return;
@@ -2259,6 +2346,7 @@ void printMenu() {
   Serial.println("space   : Emergency stop both motors");
   Serial.println("r       : Re-zero both IMUs and encoders");
   Serial.println("m       : Print this menu");
+  Serial.println("t       : Bounded Motor 2 identification (requires configuration)");
   Serial.println();
   Serial.print("Motor 1 feedback: ");
   Serial.println(getFeedbackName(motor1));
@@ -2362,6 +2450,13 @@ void loop() {
   // allowed to reach the motor driver. This also performs confirmed
   // elbow-only drift correction at full extension.
   updateElbowSafetyState();
+
+  // Identification owns Motor 2 while active; never run PI or manual simultaneously.
+  if (ident2.active) {
+    updateIdent2(longGap);
+    printTelemetry();
+    return;
+  }
 
   // Manual mode bypasses PID and applies a direct PWM command. A motor that
   // is not in manual mode continues using its normal PID controller.
